@@ -1,0 +1,427 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: EV_PNC Invoicing API
+  version: 1.0.0
+  summary: Dual-event CDR + Payment Capture join saga and issued invoice lookup API.
+  description: |
+    Canonical OpenAPI 3.1.0 contract for `EV_PNC_invoicing` (`X-12` Wave 2 commercial service).
+
+    Core invariants:
+    - Idempotent dual-event join keyed by `(tenantId, paymentId)` waiting on both `ev.roaming.cdr-received.v1`
+      and `ev.payment.payment-state-changed.v1` (`CAPTURED`) before issuing via the `V-01` GIB ACL port.
+    - All monetary amounts use integer `totalMinor` (`int64`) paired with an ISO 4217 `currency` code.
+    - Multi-tenant isolation via mandatory `X-Tenant-Id` header, correlated by `X-Request-ID` and W3C `traceparent`.
+    - All error responses return RFC 9457 `application/problem+json` (`ProblemDetails`).
+    - Zero PII on the wire or event log (no TCKN, VKN, VIN, plate, email, phone, or personal names).
+  contact:
+    name: EV_PNC Invoicing Maintainers
+    url: https://github.com/COPUR/EV_PNC_invoicing
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://api.invoicing.evpnc.example
+    description: Turkiye production API gateway
+  - url: https://sandbox.invoicing.evpnc.example
+    description: Non-production contract sandbox
+tags:
+  - name: Invoices
+    description: Issued invoice lookup scoped by tenant and paymentId.
+  - name: SagaEvents
+    description: Dual-event CDR and Payment Capture ingestion endpoints driving idempotent issuance.
+  - name: Outbox
+    description: Transactional outbox snapshot for `ev.invoice.invoice-state-changed.v1`.
+paths:
+  /v1/invoices/{paymentId}:
+    get:
+      operationId: getInvoiceByPaymentId
+      tags:
+        - Invoices
+      summary: Retrieve an issued invoice by paymentId
+      description: Returns the issued invoice for `(X-Tenant-Id, paymentId)` or RFC 9457 404 ProblemDetails.
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      responses:
+        '200':
+          description: Issued invoice found.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvoiceResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/invoices/events/cdr:
+    post:
+      operationId: ingestCdrReceived
+      tags:
+        - SagaEvents
+      summary: Record CDR arrival for the invoicing join saga
+      description: |
+        Records `cdrId` for `(X-Tenant-Id, paymentId)`. Issues the invoice immediately with HTTP 200
+        when payment capture has already arrived, or returns HTTP 202 while awaiting capture.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CdrReceivedRequest'
+      responses:
+        '200':
+          description: Both CDR and capture have arrived; invoice issued (or already issued idempotently).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SagaTransitionResponse'
+        '202':
+          description: CDR recorded; awaiting payment capture event.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SagaTransitionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/invoices/events/payment-captured:
+    post:
+      operationId: ingestPaymentCaptured
+      tags:
+        - SagaEvents
+      summary: Record payment capture arrival for the invoicing join saga
+      description: |
+        Records captured `totalMinor` and `currency` for `(X-Tenant-Id, paymentId)`. Issues the invoice
+        immediately with HTTP 200 when CDR has already arrived, or returns HTTP 202 while awaiting CDR.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentCapturedRequest'
+      responses:
+        '200':
+          description: Both capture and CDR have arrived; invoice issued (or already issued idempotently).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SagaTransitionResponse'
+        '202':
+          description: Payment capture recorded; awaiting CDR event.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SagaTransitionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /v1/invoices/outbox:
+    get:
+      operationId: listInvoiceOutboxEvents
+      tags:
+        - Outbox
+      summary: Snapshot emitted invoice outbox events for a tenant
+      description: Returns immutable `ev.invoice.invoice-state-changed.v1` outbox events scoped to `X-Tenant-Id`.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      responses:
+        '200':
+          description: Tenant-scoped outbox snapshot.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxSnapshotResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+components:
+  parameters:
+    PaymentIdPath:
+      name: paymentId
+      in: path
+      required: true
+      description: Pseudonymous payment correlation identifier.
+      schema:
+        $ref: '#/components/schemas/ExternalRefId'
+    TenantIdHeader:
+      name: X-Tenant-Id
+      in: header
+      required: true
+      description: Mandatory tenant identifier for multi-tenant isolation.
+      schema:
+        $ref: '#/components/schemas/TenantId'
+    RequestIdHeader:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Caller-supplied request correlation identifier.
+      schema:
+        $ref: '#/components/schemas/RequestId'
+    TraceparentHeader:
+      name: traceparent
+      in: header
+      required: false
+      description: W3C Trace Context traceparent header (`00-<traceId>-<spanId>-<flags>`).
+      schema:
+        $ref: '#/components/schemas/Traceparent'
+  headers:
+    RequestId:
+      description: Echoed or server-generated request correlation identifier.
+      schema:
+        $ref: '#/components/schemas/RequestId'
+    Traceparent:
+      description: Echoed W3C Trace Context traceparent header when supplied.
+      schema:
+        $ref: '#/components/schemas/Traceparent'
+  responses:
+    BadRequest:
+      description: Validation or malformed request error.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    NotFound:
+      description: Invoice resource not found for tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Conflict:
+      description: Conflicting payload received for an existing paymentId saga.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+  schemas:
+    TenantId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$'
+    ExternalRefId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-zA-Z0-9._-]{1,64}$'
+    RequestId:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[a-zA-Z0-9._:-]{1,128}$'
+    Traceparent:
+      type: string
+      pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+    CurrencyCode:
+      type: string
+      minLength: 3
+      maxLength: 3
+      pattern: '^[A-Z]{3}$'
+      description: ISO 4217 three-letter uppercase currency code.
+      examples:
+        - TRY
+    SagaStatus:
+      type: string
+      enum:
+        - PENDING_PAYMENT_CAPTURE
+        - PENDING_CDR
+        - ISSUED
+    CdrReceivedRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - paymentId
+        - cdrId
+      properties:
+        paymentId:
+          $ref: '#/components/schemas/ExternalRefId'
+        cdrId:
+          $ref: '#/components/schemas/ExternalRefId'
+    PaymentCapturedRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - paymentId
+        - totalMinor
+        - currency
+      properties:
+        paymentId:
+          $ref: '#/components/schemas/ExternalRefId'
+        totalMinor:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Total captured amount in minor currency units (e.g., kurus for TRY).
+        currency:
+          $ref: '#/components/schemas/CurrencyCode'
+    InvoiceResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - invoiceId
+        - paymentId
+        - cdrId
+        - totalMinor
+        - currency
+        - state
+        - issuedAt
+      properties:
+        invoiceId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        paymentId:
+          $ref: '#/components/schemas/ExternalRefId'
+        cdrId:
+          $ref: '#/components/schemas/ExternalRefId'
+        totalMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        currency:
+          $ref: '#/components/schemas/CurrencyCode'
+        state:
+          type: string
+          enum:
+            - ISSUED
+        issuedAt:
+          type: string
+          format: date-time
+    SagaTransitionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - paymentId
+        - status
+      properties:
+        paymentId:
+          $ref: '#/components/schemas/ExternalRefId'
+        status:
+          $ref: '#/components/schemas/SagaStatus'
+        invoice:
+          oneOf:
+            - $ref: '#/components/schemas/InvoiceResponse'
+            - type: 'null'
+    InvoiceOutboxEventView:
+      type: object
+      additionalProperties: false
+      required:
+        - topic
+        - paymentId
+        - invoiceId
+        - state
+        - occurredAt
+      properties:
+        topic:
+          type: string
+          const: ev.invoice.invoice-state-changed.v1
+        paymentId:
+          $ref: '#/components/schemas/ExternalRefId'
+        invoiceId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        state:
+          type: string
+          enum:
+            - ISSUED
+        occurredAt:
+          type: string
+          format: date-time
+    OutboxSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - tenantId
+        - events
+      properties:
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/InvoiceOutboxEventView'
+    ProblemDetails:
+      type: object
+      description: RFC 9457 Problem Details payload for machine-readable error responses.
+      additionalProperties: false
+      required:
+        - type
+        - title
+        - status
+        - code
+        - detail
+        - instance
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[a-z][a-z0-9_]*$'
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 512
+        instance:
+          type: string
+          minLength: 1
+          maxLength: 256
+        requestId:
+          type:
+            - string
+            - 'null'
+          maxLength: 128
