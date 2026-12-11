@@ -1,0 +1,17 @@
+# CON Family Cumulative Regression Manifest - MVP-4 (EV-J4-CAPTURE + Invoicing Cumulative Suites)
+# Generated: 2026-12-07 | Kaneo: CON-49
+
+[mvp4]
+EV-J4-CAPTURE | e2e/ev-j4-capture-journey.mjs (EV-J4-CAPTURE 4 scenarios) | PASS
+
+[invoicing-cumulative-suites]
+InvoiceSagaServiceTest | PASS
+InvoicingWalkingSkeletonSmokeTest | PASS
+InvoiceControllerWebMvcTest | PASS
+OpenApiContractTest | PASS
+CumulativeRegressionManifestTest | PASS
+SecurityAuthTest | PASS
+KafkaOutboxPublisherTest | PASS
+OutboxRelayServiceTest | PASS
+PostgresPersistenceAndOutboxTest | PASS
+InvoiceOutboxControllerAndDedupeTest | PASS
