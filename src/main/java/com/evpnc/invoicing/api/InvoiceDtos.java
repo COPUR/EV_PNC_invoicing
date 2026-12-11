@@ -14,6 +14,7 @@ import java.util.List;
 public final class InvoiceDtos {
 
     private static final String EXTERNAL_REF_REGEX = "^[a-zA-Z0-9._-]{1,64}$";
+    private static final String DRIVER_REF_REGEX = "^[a-zA-Z0-9._:-]{1,128}$";
     private static final String CURRENCY_REGEX = "^[A-Z]{3}$";
 
     private InvoiceDtos() {}
@@ -24,8 +25,12 @@ public final class InvoiceDtos {
         String paymentId,
         @NotBlank(message = "cdrId must not be blank")
         @Pattern(regexp = EXTERNAL_REF_REGEX, message = "cdrId contains invalid characters")
-        String cdrId
-    ) {}
+        String cdrId,
+        @Pattern(regexp = DRIVER_REF_REGEX, message = "driverRef contains invalid characters") String driverRef,
+        @Min(value = 0L, message = "kwhMillis must not be negative") Long kwhMillis
+    ) {
+        public CdrReceivedRequest(String paymentId, String cdrId) { this(paymentId, cdrId, null, null); }
+    }
 
     public record PaymentCapturedRequest(
         @NotBlank(message = "paymentId must not be blank")
@@ -36,8 +41,12 @@ public final class InvoiceDtos {
         Long totalMinor,
         @NotBlank(message = "currency must not be blank")
         @Pattern(regexp = CURRENCY_REGEX, message = "currency must be a 3-letter ISO code")
-        String currency
-    ) {}
+        String currency,
+        @Pattern(regexp = DRIVER_REF_REGEX, message = "driverRef contains invalid characters") String driverRef,
+        Instant capturedAt
+    ) {
+        public PaymentCapturedRequest(String p, Long m, String c) { this(p, m, c, null, null); }
+    }
 
     public record InvoiceResponse(
         String invoiceId,
@@ -46,8 +55,11 @@ public final class InvoiceDtos {
         long totalMinor,
         String currency,
         String state,
-        Instant issuedAt
+        Instant issuedAt, String driverRef, Long kwhMillis
     ) {
+        public InvoiceResponse(String i, String p, String c, long m, String cur, String st, Instant at) {
+            this(i, p, c, m, cur, st, at, null, null);
+        }
         public static InvoiceResponse from(InvoiceSagaService.IssuedInvoice issued) {
             return new InvoiceResponse(
                 issued.invoiceId(),
@@ -56,7 +68,7 @@ public final class InvoiceDtos {
                 issued.totalMinor(),
                 issued.currency(),
                 "ISSUED",
-                issued.issuedAt()
+                issued.issuedAt(), issued.driverRef(), issued.kwhMillis()
             );
         }
     }

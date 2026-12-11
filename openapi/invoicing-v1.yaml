@@ -33,6 +33,8 @@ tags:
   - name: Outbox
     description: Transactional outbox snapshot for `ev.invoice.invoice-state-changed.v1`.
 paths:
+  /v1/invoices:
+    get: {operationId: listInvoices, tags: [Invoices], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}, {name: driverRef, in: query, schema: {type: string}}, {name: cdrId, in: query, schema: {type: string}}, {name: paymentId, in: query, schema: {type: string}}], responses: {"200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/InvoiceResponse"}}}}}, "400": {$ref: "#/components/responses/BadRequest"}, "401": {$ref: "#/components/responses/Unauthorized"}, "403": {$ref: "#/components/responses/Forbidden"}}}
   /v1/invoices/{paymentId}:
     get:
       operationId: getInvoiceByPaymentId
@@ -178,6 +180,20 @@ paths:
                 $ref: '#/components/schemas/OutboxSnapshotResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
+  /v1/invoices/outbox/events:
+    get: {operationId: listOutboxEventsDetailed, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}, {name: topic, in: query, schema: {type: string}}, {name: status, in: query, schema: {type: string}}, {name: aggregateId, in: query, schema: {type: string}}, {name: driverRef, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/OutboxEventResponse"}}}}}, "400": {$ref: "#/components/responses/BadRequest"}, "401": {$ref: "#/components/responses/Unauthorized"}, "403": {$ref: "#/components/responses/Forbidden"}}}
+  /v1/invoices/outbox/status:
+    get: {operationId: getOutboxStatus, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}, {name: driverRef, in: query, schema: {type: string}}, {name: aggregateId, in: query, schema: {type: string}}], responses: {"200": {description: OK, content: {application/json: {schema: {$ref: "#/components/schemas/OutboxRelayStatusResponse"}}}}, "401": {$ref: "#/components/responses/Unauthorized"}, "403": {$ref: "#/components/responses/Forbidden"}}}
+  /v1/invoices/outbox/relay/pause:
+    post: {operationId: pauseOutboxRelay, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}], responses: {"200": {description: OK, content: {application/json: {schema: {$ref: "#/components/schemas/OutboxRelayStatusResponse"}}}}}}
+  /v1/invoices/outbox/relay/resume:
+    post: {operationId: resumeOutboxRelay, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}], responses: {"200": {description: OK, content: {application/json: {schema: {$ref: "#/components/schemas/OutboxRelayStatusResponse"}}}}}}
+  /v1/invoices/outbox/relay/flush:
+    post: {operationId: flushOutboxRelay, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}], requestBody: {required: false, content: {application/json: {schema: {$ref: "#/components/schemas/FlushRequest"}}}}, responses: {"200": {description: OK, content: {application/json: {schema: {$ref: "#/components/schemas/OutboxFlushResponse"}}}}}}
+  /v1/invoices/outbox/relay/run-once:
+    post: {operationId: runOnceOutboxRelay, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}], requestBody: {required: false, content: {application/json: {schema: {$ref: "#/components/schemas/FlushRequest"}}}}, responses: {"200": {description: OK, content: {application/json: {schema: {$ref: "#/components/schemas/OutboxFlushResponse"}}}}}}
+  /v1/invoices/outbox/relay/restart:
+    post: {operationId: restartOutboxRelay, tags: [Outbox], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}], requestBody: {required: false, content: {application/json: {schema: {$ref: "#/components/schemas/RestartRequest"}}}}, responses: {"200": {description: OK, content: {application/json: {schema: {$ref: "#/components/schemas/OutboxRestartResponse"}}}}}}
 components:
   parameters:
     PaymentIdPath:
@@ -236,6 +252,8 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/ProblemDetails'
+    Unauthorized: {description: Missing or invalid Bearer JWT, content: {application/problem+json: {schema: {$ref: "#/components/schemas/ProblemDetails"}}}}
+    Forbidden: {description: Insufficient scope or tenant mismatch, content: {application/problem+json: {schema: {$ref: "#/components/schemas/ProblemDetails"}}}}
   schemas:
     TenantId:
       type: string
@@ -280,6 +298,13 @@ components:
           $ref: '#/components/schemas/ExternalRefId'
         cdrId:
           $ref: '#/components/schemas/ExternalRefId'
+        driverRef:
+          type: [string, "null"]
+          pattern: '^[a-zA-Z0-9._:-]{1,128}$'
+        kwhMillis:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
     PaymentCapturedRequest:
       type: object
       additionalProperties: false
@@ -297,6 +322,12 @@ components:
           description: Total captured amount in minor currency units (e.g., kurus for TRY).
         currency:
           $ref: '#/components/schemas/CurrencyCode'
+        driverRef:
+          type: [string, "null"]
+          pattern: '^[a-zA-Z0-9._:-]{1,128}$'
+        capturedAt:
+          type: [string, "null"]
+          format: date-time
     InvoiceResponse:
       type: object
       additionalProperties: false
@@ -330,6 +361,8 @@ components:
         issuedAt:
           type: string
           format: date-time
+        driverRef: {type: [string, "null"]}
+        kwhMillis: {type: [integer, "null"], format: int64}
     SagaTransitionResponse:
       type: object
       additionalProperties: false
@@ -384,6 +417,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/InvoiceOutboxEventView'
+    FlushRequest: {type: object, properties: {maxEvents: {type: integer, minimum: 1}}}
+    RestartRequest: {type: object, properties: {flushImmediately: {type: boolean}}}
+    OutboxEventResponse: {type: object, properties: {outboxId: {type: string, format: uuid}, sequenceNo: {type: integer}, producerService: {type: string}, tenantId: {type: string}, aggregateType: {type: string}, aggregateId: {type: string}, driverRef: {type: [string, "null"]}, eventId: {type: string, format: uuid}, topic: {type: string}, status: {type: string}, attempts: {type: integer}}}
+    OutboxRelayStatusResponse: {type: object, properties: {service: {type: string}, tenantId: {type: string}, relayState: {type: string}, generation: {type: integer}, pendingCount: {type: integer}, inFlightCount: {type: integer}, failedCount: {type: integer}, deadLetterCount: {type: integer}, publishedCount: {type: integer}, unpublishedCount: {type: integer}}}
+    OutboxFlushResponse: {type: object, properties: {service: {type: string}, relayState: {type: string}, generation: {type: integer}, claimedCount: {type: integer}, publishedCount: {type: integer}, failedCount: {type: integer}, unpublishedCount: {type: integer}, events: {type: array, items: {$ref: "#/components/schemas/OutboxEventResponse"}}}}
+    OutboxRestartResponse: {type: object, properties: {service: {type: string}, relayState: {type: string}, generation: {type: integer}, recoveredCount: {type: integer}, publishedCount: {type: integer}, unpublishedCount: {type: integer}, events: {type: array, items: {$ref: "#/components/schemas/OutboxEventResponse"}}}}
     ProblemDetails:
       type: object
       description: RFC 9457 Problem Details payload for machine-readable error responses.

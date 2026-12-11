@@ -1,184 +1,93 @@
 package com.evpnc.invoicing;
-
+import com.evpnc.invoicing.outbox.OutboxEvent;
+import com.evpnc.invoicing.outbox.OutboxRepository;
+import com.evpnc.invoicing.persistence.InMemoryInvoicingRepository;
+import com.evpnc.invoicing.persistence.InvoicingRepository;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-
-/**
- * Invoicing saga (02-tech-stack 2.2 &amp; v0.2 fix):
- * Waits for BOTH ev.roaming.cdr-received.v1 AND ev.payment.payment-state-changed.v1 (CAPTURED)
- * keyed by (tenantId, paymentId), then issues via the V-01 GIB ACL port and emits
- * ev.invoice.invoice-state-changed.v1.
- */
+import tools.jackson.databind.ObjectMapper;
+/** Invoicing saga: joins CDR and payment capture keyed by {@code (tenantId, paymentId)}, dedupes CDR, stages outbox. */
 @Service
-public class InvoiceSagaService {
-
-    private static final String DEFAULT_TENANT = "default";
+public class InvoiceSagaService { private static final String DEFAULT_TENANT = "default";
     private static final String DEFAULT_CURRENCY = "TRY";
-    private static final String OUTBOX_TOPIC = "ev.invoice.invoice-state-changed.v1";
     private static final Pattern ISO_CURRENCY = Pattern.compile("^[A-Z]{3}$");
-
-    public record IssuedInvoice(
-        String invoiceId,
-        String paymentId,
-        String cdrId,
-        long totalMinor,
-        String currency,
-        Instant issuedAt
-    ) {}
-
+    public record IssuedInvoice(String invoiceId, String paymentId, String cdrId, long totalMinor, String currency,
+            Instant issuedAt, String driverRef, Long kwhMillis) {
+        public IssuedInvoice(String invoiceId, String paymentId, String cdrId, long totalMinor,
+                String currency, Instant issuedAt) {
+            this(invoiceId, paymentId, cdrId, totalMinor, currency, issuedAt, null, null); } }
     public record InvoiceOutboxEvent(
-        String topic,
-        String paymentId,
-        String invoiceId,
-        String state,
-        Instant occurredAt
-    ) {}
-
-    private record TenantPaymentKey(String tenantId, String paymentId) {}
-
-    private record CaptureDetails(long totalMinor, String currency) {}
-
-    private final GibInvoiceIssuerPort gibInvoiceIssuer;
-    private final Map<TenantPaymentKey, String> cdrByPayment = new ConcurrentHashMap<>();
-    private final Map<TenantPaymentKey, CaptureDetails> captureByPayment = new ConcurrentHashMap<>();
-    private final Map<TenantPaymentKey, IssuedInvoice> issuedByPayment = new ConcurrentHashMap<>();
-    private final Map<String, List<InvoiceOutboxEvent>> outboxByTenant = new ConcurrentHashMap<>();
-    private final List<InvoiceOutboxEvent> allOutbox = new CopyOnWriteArrayList<>();
-
-    public InvoiceSagaService() {
-        this(new StubGibInvoiceIssuerAdapter());
-    }
-
-    @Autowired
+        String topic, String paymentId, String invoiceId, String state, Instant occurredAt) { }
+    private final GibInvoiceIssuerPort gibInvoiceIssuer; private final InvoicingRepository invoicingRepository;
+    private final OutboxRepository outboxRepository; private final ObjectMapper objectMapper;
+    private final String invoiceStateChangedTopic; private final int outboxMaxAttempts;
+    public InvoiceSagaService() { this(new StubGibInvoiceIssuerAdapter()); }
     public InvoiceSagaService(GibInvoiceIssuerPort gibInvoiceIssuer) {
-        this.gibInvoiceIssuer = Objects.requireNonNull(gibInvoiceIssuer, "gibInvoiceIssuer must not be null");
-    }
-
-    public Optional<IssuedInvoice> onCdrReceived(String paymentId, String cdrId) {
-        return onCdrReceived(DEFAULT_TENANT, paymentId, cdrId);
-    }
-
-    public Optional<IssuedInvoice> onCdrReceived(String tenantId, String paymentId, String cdrId) {
-        String validTenant = requireNonBlank(tenantId, "tenantId");
-        String validPaymentId = requireNonBlank(paymentId, "paymentId");
-        String validCdrId = requireNonBlank(cdrId, "cdrId");
-
-        TenantPaymentKey key = new TenantPaymentKey(validTenant, validPaymentId);
-        String existingCdr = cdrByPayment.putIfAbsent(key, validCdrId);
-        if (existingCdr != null && !existingCdr.equals(validCdrId)) {
-            throw new InvoiceConflictException("Conflicting cdrId received for paymentId: " + validPaymentId);
-        }
-        return tryIssue(key);
-    }
-
-    public Optional<IssuedInvoice> onPaymentCaptured(String paymentId, long totalMinor) {
-        return onPaymentCaptured(DEFAULT_TENANT, paymentId, totalMinor, DEFAULT_CURRENCY);
-    }
-
-    public Optional<IssuedInvoice> onPaymentCaptured(
-        String tenantId,
-        String paymentId,
-        long totalMinor,
-        String currency
-    ) {
-        String validTenant = requireNonBlank(tenantId, "tenantId");
-        String validPaymentId = requireNonBlank(paymentId, "paymentId");
-        if (totalMinor <= 0L) {
-            throw new IllegalArgumentException("totalMinor must be positive");
-        }
-        String validCurrency = requireCurrency(currency);
-
-        TenantPaymentKey key = new TenantPaymentKey(validTenant, validPaymentId);
-        CaptureDetails incoming = new CaptureDetails(totalMinor, validCurrency);
-        CaptureDetails existing = captureByPayment.putIfAbsent(key, incoming);
-        if (existing != null && !existing.equals(incoming)) {
-            throw new InvoiceConflictException(
-                "Conflicting payment capture payload received for paymentId: " + validPaymentId
-            );
-        }
-        return tryIssue(key);
-    }
-
-    public IssuedInvoice getIssuedInvoice(String tenantId, String paymentId) {
-        String validTenant = requireNonBlank(tenantId, "tenantId");
-        String validPaymentId = requireNonBlank(paymentId, "paymentId");
-        IssuedInvoice issued = issuedByPayment.get(new TenantPaymentKey(validTenant, validPaymentId));
-        if (issued == null) {
-            throw new InvoiceNotFoundException(validPaymentId);
-        }
-        return issued;
-    }
-
-    public List<InvoiceOutboxEvent> outboxSnapshot() {
-        return List.copyOf(allOutbox);
-    }
-
-    public List<InvoiceOutboxEvent> outboxSnapshot(String tenantId) {
-        String validTenant = requireNonBlank(tenantId, "tenantId");
-        List<InvoiceOutboxEvent> events = outboxByTenant.get(validTenant);
-        return events == null ? List.of() : List.copyOf(events);
-    }
-
-    private Optional<IssuedInvoice> tryIssue(TenantPaymentKey key) {
-        String cdrId = cdrByPayment.get(key);
-        CaptureDetails capture = captureByPayment.get(key);
-        if (cdrId == null || capture == null) {
-            return Optional.empty();
-        }
-        IssuedInvoice issued = issuedByPayment.computeIfAbsent(key, k -> {
-            String invoiceRef = gibInvoiceIssuer.issueInvoiceReference(
-                new GibInvoiceIssuerPort.GibIssueCommand(
-                    k.tenantId(),
-                    k.paymentId(),
-                    cdrId,
-                    capture.totalMinor(),
-                    capture.currency()
-                )
-            );
-            Instant now = Instant.now();
-            IssuedInvoice created = new IssuedInvoice(
-                invoiceRef,
-                k.paymentId(),
-                cdrId,
-                capture.totalMinor(),
-                capture.currency(),
-                now
-            );
-            InvoiceOutboxEvent event = new InvoiceOutboxEvent(
-                OUTBOX_TOPIC,
-                k.paymentId(),
-                created.invoiceId(),
-                "ISSUED",
-                created.issuedAt()
-            );
-            outboxByTenant
-                .computeIfAbsent(k.tenantId(), ignored -> new CopyOnWriteArrayList<>())
-                .add(event);
-            allOutbox.add(event);
-            return created;
-        });
-        return Optional.of(issued);
-    }
-
-    private static String requireNonBlank(String value, String fieldName) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(fieldName + " must not be blank");
-        }
-        return value;
-    }
-
-    private static String requireCurrency(String currency) {
-        if (currency == null || !ISO_CURRENCY.matcher(currency).matches()) {
-            throw new IllegalArgumentException("currency must be a 3-letter uppercase ISO code");
-        }
-        return currency;
-    }
-}
+        this(gibInvoiceIssuer, new InMemoryInvoicingRepository(Clock.systemUTC()), null, new ObjectMapper(),
+            InvoicingRepository.TOPIC_INVOICE_STATE_CHANGED, 0); }
+    @Autowired
+    public InvoiceSagaService(GibInvoiceIssuerPort gibInvoiceIssuer, InvoicingRepository invoicingRepository,
+            OutboxRepository outboxRepository, ObjectProvider<ObjectMapper> objectMapperProvider,
+            @Value("${con.kafka.topics.invoice-state-changed:ev.invoice.invoice-state-changed.v1}") String topic,
+            @Value("${con.outbox.max-attempts:0}") int outboxMaxAttempts) {
+        this(gibInvoiceIssuer, invoicingRepository, outboxRepository,
+            objectMapperProvider.getIfAvailable(ObjectMapper::new), topic, outboxMaxAttempts); }
+    private InvoiceSagaService(GibInvoiceIssuerPort g, InvoicingRepository inv, OutboxRepository ob,
+            ObjectMapper om, String topic, int maxAtt) {
+        this.gibInvoiceIssuer = Objects.requireNonNull(g, "gibInvoiceIssuer must not be null");
+        this.invoicingRepository = Objects.requireNonNull(inv, "invoicingRepository");
+        this.outboxRepository = ob != null ? ob : (inv instanceof OutboxRepository o ? o : null);
+        this.objectMapper = Objects.requireNonNull(om, "objectMapper");
+        this.invoiceStateChangedTopic = (topic == null || topic.isBlank())
+            ? InvoicingRepository.TOPIC_INVOICE_STATE_CHANGED : topic.trim();
+        this.outboxMaxAttempts = Math.max(0, maxAtt); }
+    public Optional<IssuedInvoice> onCdrReceived(String p, String c) { return onCdrReceived(DEFAULT_TENANT, p, c); }
+    public Optional<IssuedInvoice> onCdrReceived(String t, String p, String c) {
+        return onCdrReceived(t, p, c, null, null, null, null); }
+    public Optional<IssuedInvoice> onCdrReceived(String t, String p, String c,
+            String drv, Long kwh, String corr, String tr) {
+        if (kwh != null && kwh < 0L) { throw new IllegalArgumentException("kwhMillis must not be negative"); }
+        return invoicingRepository.recordCdrAndTryIssue(new InvoicingRepository.CdrEventCommand(
+            reqTenant(t), req(p, "paymentId"), req(c, "cdrId"), t2n(drv), kwh, t2n(corr), t2n(tr)),
+            gibInvoiceIssuer, outboxRepository, objectMapper, invoiceStateChangedTopic, outboxMaxAttempts); }
+    public Optional<IssuedInvoice> onPaymentCaptured(String p, long minor) {
+        return onPaymentCaptured(DEFAULT_TENANT, p, minor, DEFAULT_CURRENCY); }
+    public Optional<IssuedInvoice> onPaymentCaptured(String t, String p, long minor, String cur) {
+        return onPaymentCaptured(t, p, minor, cur, null, null, null, null); }
+    public Optional<IssuedInvoice> onPaymentCaptured(String t, String p, long minor,
+            String cur, String drv, Instant capAt, String corr, String tr) {
+        String vt = reqTenant(t); String vp = req(p, "paymentId");
+        if (minor <= 0L) { throw new IllegalArgumentException("totalMinor must be positive"); }
+        if (cur == null || !ISO_CURRENCY.matcher(cur).matches()) {
+            throw new IllegalArgumentException("currency must be a 3-letter uppercase ISO code"); }
+        return invoicingRepository.recordCaptureAndTryIssue(new InvoicingRepository.PaymentCapturedCommand(
+            vt, vp, minor, cur, t2n(drv), capAt, t2n(corr), t2n(tr)),
+            gibInvoiceIssuer, outboxRepository, objectMapper, invoiceStateChangedTopic, outboxMaxAttempts); }
+    public IssuedInvoice getIssuedInvoice(String t, String p) { String vp = req(p, "paymentId");
+        return invoicingRepository.findByPaymentId(reqTenant(t), vp)
+            .orElseThrow(() -> new InvoiceNotFoundException(vp)); }
+    public List<IssuedInvoice> listIssuedInvoices(String t, String drv, String cdr, String pay) {
+        return invoicingRepository.findInvoices(reqTenant(t), t2n(drv), t2n(cdr), t2n(pay)); }
+    public List<InvoiceOutboxEvent> outboxSnapshot() { return views(outboxRepository.findEvents(
+            null, List.of(InvoicingRepository.PRODUCER_INVOICING), null, null, null, null, 500)); }
+    public List<InvoiceOutboxEvent> outboxSnapshot(String t) {
+        return views(outboxRepository.findEvents(reqTenant(t),
+            List.of(InvoicingRepository.PRODUCER_INVOICING), null, null, null, null, 500)); }
+    private static List<InvoiceOutboxEvent> views(List<OutboxEvent> evs) {
+        return evs.stream().map(e -> new InvoiceOutboxEvent(
+            e.topic(), payId(e.partitionKey()), e.aggregateId(), "ISSUED", e.createdAt())).toList(); }
+    private static String payId(String pk) {
+        int i = pk.indexOf(':'); return i >= 0 && i + 1 < pk.length() ? pk.substring(i + 1) : pk; }
+    private static String t2n(String v) { return (v == null || v.isBlank()) ? null : v.trim(); }
+    private static String reqTenant(String t) { return req(t, "tenantId").trim().toLowerCase(Locale.ROOT); }
+    private static String req(String v, String n) {
+        if (v == null || v.isBlank()) { throw new IllegalArgumentException(n + " must not be blank"); } return v; } }
