@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.evpnc.invoicing.persistence.InvoicingConfiguration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -80,5 +81,40 @@ class InvoiceSagaServiceTest {
 
         List<InvoiceSagaService.InvoiceOutboxEvent> snapshot = svc.outboxSnapshot("cpo-1");
         assertThrows(UnsupportedOperationException.class, snapshot::clear);
+    }
+
+    @Test
+    void computesGuestReceiptWithConfiguredVatRateFromSingleLoaderAndIsolatesTenants() {
+        InvoiceSagaService defaultSvc = new InvoiceSagaService();
+        defaultSvc.onCdrReceived("cpo-guest", "pay-guest-1", "CDR-G-1", "guest-ref-99", 18500L, null, null);
+        defaultSvc.onPaymentCaptured("cpo-guest", "pay-guest-1", 12000L, "TRY", "guest-ref-99", null, null, null);
+
+        var receipt = defaultSvc.getGuestReceipt("cpo-guest", "pay-guest-1");
+        assertEquals("RCP-GIB-pay-guest-1", receipt.receiptId());
+        assertEquals("GIB-pay-guest-1", receipt.invoiceId());
+        assertEquals(12000L, receipt.totalMinor());
+        assertEquals(2000, receipt.vatRateBps());
+        assertEquals(2000L, receipt.vatMinor());
+        assertEquals(10000L, receipt.netMinor());
+        assertEquals("TRY", receipt.currency());
+        assertEquals("GUEST_AFIR", receipt.receiptMode());
+        assertEquals("AFIR_AD_HOC_STATUTORY", receipt.legalBasis());
+        assertEquals(false, receipt.accountRequired());
+        assertEquals(true, receipt.vatIncluded());
+        assertEquals(18500L, receipt.kwhMillis());
+
+        InvoicingConfiguration cfg = new InvoicingConfiguration();
+        var customCfg = cfg.guestReceiptConfig(1000);
+        InvoiceSagaService customSvc = new InvoiceSagaService(new StubGibInvoiceIssuerAdapter(), customCfg);
+        customSvc.onCdrReceived("cpo-guest", "pay-guest-2", "CDR-G-2");
+        customSvc.onPaymentCaptured("cpo-guest", "pay-guest-2", 11000L, "EUR");
+        var customReceipt = customSvc.getGuestReceipt("cpo-guest", "pay-guest-2");
+        assertEquals(1000, customReceipt.vatRateBps());
+        assertEquals(1000L, customReceipt.vatMinor());
+        assertEquals(10000L, customReceipt.netMinor());
+
+        assertThrows(InvoiceNotFoundException.class, () -> defaultSvc.getGuestReceipt("other-tenant", "pay-guest-1"));
+        assertThrows(IllegalArgumentException.class, () -> cfg.guestReceiptConfig(-1));
+        assertThrows(IllegalArgumentException.class, () -> cfg.guestReceiptConfig(10001));
     }
 }

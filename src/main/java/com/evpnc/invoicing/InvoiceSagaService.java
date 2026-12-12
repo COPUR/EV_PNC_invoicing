@@ -2,7 +2,10 @@ package com.evpnc.invoicing;
 import com.evpnc.invoicing.outbox.OutboxEvent;
 import com.evpnc.invoicing.outbox.OutboxRepository;
 import com.evpnc.invoicing.persistence.InMemoryInvoicingRepository;
+import com.evpnc.invoicing.persistence.InvoicingConfiguration;
 import com.evpnc.invoicing.persistence.InvoicingRepository;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -27,26 +30,49 @@ public class InvoiceSagaService { private static final String DEFAULT_TENANT = "
             this(invoiceId, paymentId, cdrId, totalMinor, currency, issuedAt, null, null); } }
     public record InvoiceOutboxEvent(
         String topic, String paymentId, String invoiceId, String state, Instant occurredAt) { }
+    /** Statutory AFIR ad-hoc guest charging receipt view with VAT breakdown and zero PII. */
+    public record GuestReceipt(String receiptId, String invoiceId, String paymentId, String cdrId,
+        long totalMinor, long netMinor, long vatMinor, int vatRateBps, String currency, String state,
+        String receiptMode, String legalBasis, boolean accountRequired, boolean vatIncluded,
+        Instant issuedAt, Long kwhMillis) { }
     private final GibInvoiceIssuerPort gibInvoiceIssuer; private final InvoicingRepository invoicingRepository;
     private final OutboxRepository outboxRepository; private final ObjectMapper objectMapper;
     private final String invoiceStateChangedTopic; private final int outboxMaxAttempts;
+    private final int guestVatRateBps;
     public InvoiceSagaService() { this(new StubGibInvoiceIssuerAdapter()); }
     public InvoiceSagaService(GibInvoiceIssuerPort gibInvoiceIssuer) {
+        this(gibInvoiceIssuer, new InvoicingConfiguration.GuestReceiptConfig(
+            InvoicingConfiguration.GuestReceiptConfig.DEFAULT_VAT_RATE_BPS)); }
+    public InvoiceSagaService(GibInvoiceIssuerPort gibInvoiceIssuer,
+            InvoicingConfiguration.GuestReceiptConfig guestConfig) {
         this(gibInvoiceIssuer, new InMemoryInvoicingRepository(Clock.systemUTC()), null, new ObjectMapper(),
-            InvoicingRepository.TOPIC_INVOICE_STATE_CHANGED, 0); }
+            guestConfig, InvoicingRepository.TOPIC_INVOICE_STATE_CHANGED, 0); }
+    public InvoiceSagaService(GibInvoiceIssuerPort gibInvoiceIssuer, InvoicingRepository invoicingRepository,
+            OutboxRepository outboxRepository, ObjectProvider<ObjectMapper> objectMapperProvider,
+            String topic, int outboxMaxAttempts) {
+        this(gibInvoiceIssuer, invoicingRepository, outboxRepository,
+            objectMapperProvider.getIfAvailable(ObjectMapper::new),
+            new InvoicingConfiguration.GuestReceiptConfig(
+                InvoicingConfiguration.GuestReceiptConfig.DEFAULT_VAT_RATE_BPS),
+            topic, outboxMaxAttempts); }
     @Autowired
     public InvoiceSagaService(GibInvoiceIssuerPort gibInvoiceIssuer, InvoicingRepository invoicingRepository,
             OutboxRepository outboxRepository, ObjectProvider<ObjectMapper> objectMapperProvider,
+            ObjectProvider<InvoicingConfiguration.GuestReceiptConfig> guestConfigProvider,
             @Value("${con.kafka.topics.invoice-state-changed:ev.invoice.invoice-state-changed.v1}") String topic,
             @Value("${con.outbox.max-attempts:0}") int outboxMaxAttempts) {
         this(gibInvoiceIssuer, invoicingRepository, outboxRepository,
-            objectMapperProvider.getIfAvailable(ObjectMapper::new), topic, outboxMaxAttempts); }
+            objectMapperProvider.getIfAvailable(ObjectMapper::new),
+            guestConfigProvider.getIfAvailable(() -> new InvoicingConfiguration.GuestReceiptConfig(
+                InvoicingConfiguration.GuestReceiptConfig.DEFAULT_VAT_RATE_BPS)),
+            topic, outboxMaxAttempts); }
     private InvoiceSagaService(GibInvoiceIssuerPort g, InvoicingRepository inv, OutboxRepository ob,
-            ObjectMapper om, String topic, int maxAtt) {
+            ObjectMapper om, InvoicingConfiguration.GuestReceiptConfig guestCfg, String topic, int maxAtt) {
         this.gibInvoiceIssuer = Objects.requireNonNull(g, "gibInvoiceIssuer must not be null");
         this.invoicingRepository = Objects.requireNonNull(inv, "invoicingRepository");
         this.outboxRepository = ob != null ? ob : (inv instanceof OutboxRepository o ? o : null);
         this.objectMapper = Objects.requireNonNull(om, "objectMapper");
+        this.guestVatRateBps = Objects.requireNonNull(guestCfg, "guestConfig").vatRateBps();
         this.invoiceStateChangedTopic = (topic == null || topic.isBlank())
             ? InvoicingRepository.TOPIC_INVOICE_STATE_CHANGED : topic.trim();
         this.outboxMaxAttempts = Math.max(0, maxAtt); }
@@ -75,6 +101,16 @@ public class InvoiceSagaService { private static final String DEFAULT_TENANT = "
     public IssuedInvoice getIssuedInvoice(String t, String p) { String vp = req(p, "paymentId");
         return invoicingRepository.findByPaymentId(reqTenant(t), vp)
             .orElseThrow(() -> new InvoiceNotFoundException(vp)); }
+    public GuestReceipt getGuestReceipt(String t, String p) {
+        IssuedInvoice inv = getIssuedInvoice(t, p);
+        long vatMinor = BigDecimal.valueOf(inv.totalMinor())
+            .multiply(BigDecimal.valueOf(guestVatRateBps))
+            .divide(BigDecimal.valueOf(10_000L + guestVatRateBps), 0, RoundingMode.HALF_UP)
+            .longValueExact();
+        long netMinor = inv.totalMinor() - vatMinor;
+        return new GuestReceipt("RCP-" + inv.invoiceId(), inv.invoiceId(), inv.paymentId(), inv.cdrId(),
+            inv.totalMinor(), netMinor, vatMinor, guestVatRateBps, inv.currency(), "ISSUED",
+            "GUEST_AFIR", "AFIR_AD_HOC_STATUTORY", false, true, inv.issuedAt(), inv.kwhMillis()); }
     public List<IssuedInvoice> listIssuedInvoices(String t, String drv, String cdr, String pay) {
         return invoicingRepository.findInvoices(reqTenant(t), t2n(drv), t2n(cdr), t2n(pay)); }
     public List<InvoiceOutboxEvent> outboxSnapshot() { return views(outboxRepository.findEvents(

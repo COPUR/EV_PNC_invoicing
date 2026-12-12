@@ -15,3 +15,4 @@ KafkaOutboxPublisherTest | PASS
 OutboxRelayServiceTest | PASS
 PostgresPersistenceAndOutboxTest | PASS
 InvoiceOutboxControllerAndDedupeTest | PASS
+GuestReceiptControllerWebMvcTest | PASS

@@ -107,4 +107,45 @@ public final class InvoiceDtos {
         String tenantId,
         List<InvoiceOutboxEventView> events
     ) {}
+
+    /** Statutory AFIR guest receipt response with VAT breakdown and zero PII. */
+    public record GuestReceiptResponse(
+        String receiptId,
+        String invoiceId,
+        String paymentId,
+        String cdrId,
+        long totalMinor,
+        long netMinor,
+        long vatMinor,
+        int vatRateBps,
+        String currency,
+        String state,
+        String receiptMode,
+        String legalBasis,
+        boolean accountRequired,
+        boolean vatIncluded,
+        Instant issuedAt,
+        Long kwhMillis
+    ) {
+        public static GuestReceiptResponse from(InvoiceSagaService.GuestReceipt receipt) {
+            return new GuestReceiptResponse(
+                receipt.receiptId(),
+                receipt.invoiceId(),
+                receipt.paymentId(),
+                receipt.cdrId(),
+                receipt.totalMinor(),
+                receipt.netMinor(),
+                receipt.vatMinor(),
+                receipt.vatRateBps(),
+                receipt.currency(),
+                receipt.state(),
+                receipt.receiptMode(),
+                receipt.legalBasis(),
+                receipt.accountRequired(),
+                receipt.vatIncluded(),
+                receipt.issuedAt(),
+                receipt.kwhMillis()
+            );
+        }
+    }
 }
