@@ -18,6 +18,15 @@ class OpenApiContractTest {
 
         assertTrue(spec.contains("openapi: 3.1.0"));
         assertTrue(spec.contains("/v1/invoices/{paymentId}:"));
+        assertTrue(spec.contains("/v1/guest/receipts/{paymentId}:"));
+        assertTrue(spec.contains("getGuestReceiptByPaymentId"));
+        assertTrue(spec.contains("GuestReceiptResponse:"));
+        assertTrue(spec.contains("netMinor:"));
+        assertTrue(spec.contains("vatMinor:"));
+        assertTrue(spec.contains("vatRateBps:"));
+        assertTrue(spec.contains("receiptMode:"));
+        assertTrue(spec.contains("legalBasis:"));
+        assertTrue(spec.contains("accountRequired:"));
         assertTrue(spec.contains("/v1/invoices/events/cdr:"));
         assertTrue(spec.contains("/v1/invoices/events/payment-captured:"));
         assertTrue(spec.contains("totalMinor:"));

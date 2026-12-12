@@ -21,10 +21,10 @@ import java.text.ParseException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import org.springframework.beans.factory.ObjectProvider;
@@ -44,6 +44,8 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
     private record CachedJwks(JWKSet set, Instant fetched, Instant exp) { }
     private record Rej(HttpStatus status, String code, String detail) { }
     private static final String PROBLEM_BASE = "https://problems.evpnc.example/invoicing/";
+    private static final Set<String> GUEST_RECEIPT_ROLES = Set.of(
+        "DRIVER", "GUEST", "OPERATOR", "EMSP", "CPO", "ADMIN", "SERVICE");
     private final ObjectMapper mapper; private final Clock clock; private final boolean enabled;
     private final String jwksUri; private final String issuerUri; private final String audience;
     private final long skewSec;
@@ -78,19 +80,55 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
             return new Rej(HttpStatus.UNAUTHORIZED, "invalid_issuer", "Issuer mismatch"); }
         if (audience.isBlank() || c.getAudience() == null || !c.getAudience().contains(audience)) {
             return new Rej(HttpStatus.UNAUTHORIZED, "invalid_audience", "Audience mismatch"); }
-        String sc = "GET".equalsIgnoreCase(req.getMethod()) ? "invoices:read" : "invoices:write";
-        if (!scopes(c).contains(sc)) {
-            return new Rej(HttpStatus.FORBIDDEN, "insufficient_scope", "Missing scope: " + sc); }
+        boolean guestReceipt = isGuestReceiptPath(req.getRequestURI());
+        Set<String> tokenScopes = scopes(c);
+        if (guestReceipt) {
+            boolean readOp = "GET".equalsIgnoreCase(req.getMethod());
+            if (readOp) {
+                if (!tokenScopes.contains("invoices:read") && !tokenScopes.contains("guest:receipts:read")) {
+                    return new Rej(HttpStatus.FORBIDDEN, "insufficient_scope",
+                        "Missing scope: guest:receipts:read or invoices:read"); }
+            } else if (!tokenScopes.contains("invoices:write")) {
+                return new Rej(HttpStatus.FORBIDDEN, "insufficient_scope", "Missing scope: invoices:write"); }
+            if (roles(c).stream().noneMatch(GUEST_RECEIPT_ROLES::contains)) {
+                return new Rej(HttpStatus.FORBIDDEN, "insufficient_role",
+                    "Missing or disallowed RBAC role for guest receipt"); }
+        } else {
+            String sc = "GET".equalsIgnoreCase(req.getMethod()) ? "invoices:read" : "invoices:write";
+            if (!tokenScopes.contains(sc)) {
+                return new Rej(HttpStatus.FORBIDDEN, "insufficient_scope", "Missing scope: " + sc); }
+        }
         String ht = req.getHeader("X-Tenant-Id"); Object ct = c.getClaim("tenant_id");
         String ctv = ct == null ? "" : String.valueOf(ct).trim();
         if (ctv.isBlank() || (ht != null && !ht.isBlank() && !ctv.equalsIgnoreCase(ht.trim()))) {
             return new Rej(HttpStatus.FORBIDDEN, "tenant_mismatch", "Token tenant_id mismatch"); } return null; }
-    private static Set<String> scopes(JWTClaimsSet c) { Object sc = c.getClaim("scope");
-        if (sc instanceof Collection<?> col) { Set<String> out = new LinkedHashSet<>(); for (Object i : col) {
-                if (i != null && !String.valueOf(i).isBlank()) { out.add(String.valueOf(i).trim()); } }
-            return Set.copyOf(out); }
-        return sc == null ? Set.of() : Set.copyOf(Arrays.stream(String.valueOf(sc).split("\\s+"))
-            .map(String::trim).filter(s -> !s.isEmpty()).toList()); }
+    private static boolean isGuestReceiptPath(String uri) {
+        return uri != null && (uri.equals("/v1/guest/receipts") || uri.startsWith("/v1/guest/receipts/")
+            || uri.equals("/api/v1/guest/receipts") || uri.startsWith("/api/v1/guest/receipts/")); }
+    private static Set<String> scopes(JWTClaimsSet c) {
+        Set<String> out = new LinkedHashSet<>();
+        addTokens(out, c.getClaim("scope"), false);
+        addTokens(out, c.getClaim("scp"), false);
+        return Set.copyOf(out); }
+    private static Set<String> roles(JWTClaimsSet c) {
+        Set<String> out = new LinkedHashSet<>();
+        addTokens(out, c.getClaim("role"), true);
+        addTokens(out, c.getClaim("roles"), true);
+        addTokens(out, c.getClaim("authorities"), true);
+        return Set.copyOf(out); }
+    private static void addTokens(Set<String> out, Object raw, boolean upperCase) {
+        if (raw == null) { return; }
+        if (raw instanceof Collection<?> col) {
+            for (Object i : col) { addTokens(out, i, upperCase); }
+            return;
+        }
+        for (String token : String.valueOf(raw).split("[\\s,]+")) {
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty()) {
+                out.add(upperCase ? trimmed.toUpperCase(Locale.ROOT) : trimmed);
+            }
+        }
+    }
     private JWTClaimsSet parseAndVerify(String token) { try { SignedJWT jwt = SignedJWT.parse(token);
             if (!JWSAlgorithm.RS256.equals(jwt.getHeader().getAlgorithm())) { return null; }
             String kid = jwt.getHeader().getKeyID(); JWKSet jwks = fetchJwks(kid, false);

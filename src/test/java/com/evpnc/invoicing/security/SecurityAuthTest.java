@@ -79,10 +79,47 @@ class SecurityAuthTest { private static final String ISS = "https://auth.evpnc.l
         f.doFilter(req("GET", "/v1/invoices", b(k2, clk, 300, 0, ISS, AUD, "invoices:read", "t1"), "t1"),
             new MockHttpServletResponse(), ok2); assertTrue(ok2.getRequest() != null && hits.get() > h1);
         code.set(500); clk.plus(400L); rej(f, "GET", valid, "t1", 401, "invalid_token"); }
+    @Test void enforcesAuthScopeRoleRbacAndTenantOnGuestReceiptsEndpoint() throws Exception {
+        RSAKey key = rsa("k-guest");
+        String jwksBody = new JWKSet(key.toPublicJWK()).toString();
+        srv = HttpServer.create(new InetSocketAddress(0), 0);
+        srv.createContext("/jwks", ex -> {
+            byte[] b = jwksBody.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            try (var os = ex.getResponseBody()) { os.write(b); }
+        });
+        srv.start();
+        MutableClock clk = new MutableClock(Instant.parse("2026-12-07T00:00:00Z"));
+        String uri = "http://127.0.0.1:" + srv.getAddress().getPort() + "/jwks";
+        BearerJwtAuthFilter filter = new BearerJwtAuthFilter(new ObjectMapper(), clk, true, uri, ISS, AUD, 30L);
+        String guestPath = "/v1/guest/receipts/pay-guest-1";
+        assertFalse(filter.shouldNotFilter(req("GET", guestPath, null, null)));
+        assertFalse(filter.shouldNotFilter(req("GET", "/api" + guestPath, null, null)));
+        rejPath(filter, "GET", guestPath, null, "t1", 401, "missing_bearer_token");
+        rejPath(filter, "GET", guestPath,
+            bRole(key, clk, ISS, AUD, "invoices:write", "t1", "DRIVER"), "t1", 403, "insufficient_scope");
+        rejPath(filter, "GET", guestPath,
+            bRole(key, clk, ISS, AUD, "guest:receipts:read", "t1", null), "t1", 403, "insufficient_role");
+        rejPath(filter, "GET", guestPath,
+            bRole(key, clk, ISS, AUD, "guest:receipts:read", "t1", "VIEWER"), "t1", 403, "insufficient_role");
+        rejPath(filter, "GET", guestPath,
+            bRole(key, clk, ISS, AUD, "guest:receipts:read", "t1", "DRIVER"), "t2", 403, "tenant_mismatch");
+        for (String role : List.of("DRIVER", "OPERATOR", "SERVICE")) {
+            MockFilterChain pass = new MockFilterChain();
+            filter.doFilter(req("GET", guestPath,
+                bRole(key, clk, ISS, AUD, "guest:receipts:read", "t1", role), "t1"),
+                new MockHttpServletResponse(), pass);
+            assertTrue(pass.getRequest() != null, "Expected RBAC pass for role=" + role);
+        }
+    }
     private static void rej(BearerJwtAuthFilter f, String m, String auth, String t, int st, String c)
             throws Exception {
+        rejPath(f, m, "/v1/invoices", auth, t, st, c);
+    }
+    private static void rejPath(BearerJwtAuthFilter f, String m, String path, String auth, String t, int st, String c)
+            throws Exception {
         MockHttpServletResponse res = new MockHttpServletResponse(); MockFilterChain ch = new MockFilterChain();
-        f.doFilter(req(m, "/v1/invoices", auth, t), res, ch);
+        f.doFilter(req(m, path, auth, t), res, ch);
         assertEquals(st, res.getStatus()); assertTrue(ch.getRequest() == null);
         assertEquals("application/problem+json", res.getContentType());
         assertTrue(res.getContentAsString().contains(c));
@@ -102,6 +139,18 @@ class SecurityAuthTest { private static final String ISS = "https://auth.evpnc.l
             throws Exception {
         SignedJWT j = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(k.getKeyID()).build(),
             cl(c, eo, no, i, a, s, t)); j.sign(new RSASSASigner(k)); return "Bearer " + j.serialize(); }
+    private static String bRole(RSAKey k, Clock c, String iss, String aud, Object sc, String t, String role)
+            throws Exception {
+        Instant now = c.instant();
+        JWTClaimsSet.Builder cb = new JWTClaimsSet.Builder().issuer(iss).audience(aud)
+            .expirationTime(Date.from(now.plusSeconds(300L)))
+            .notBeforeTime(Date.from(now))
+            .claim("scope", sc).claim("tenant_id", t);
+        if (role != null) { cb.claim("role", role); }
+        SignedJWT j = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(k.getKeyID()).build(), cb.build());
+        j.sign(new RSASSASigner(k));
+        return "Bearer " + j.serialize();
+    }
     static final class MutableClock extends Clock {
         private Instant cur; MutableClock(Instant i) { this.cur = i; } void plus(long s) { cur = cur.plusSeconds(s); }
         @Override public ZoneId getZone() { return ZoneId.of("UTC"); }

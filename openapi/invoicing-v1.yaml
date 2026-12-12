@@ -32,6 +32,8 @@ tags:
     description: Dual-event CDR and Payment Capture ingestion endpoints driving idempotent issuance.
   - name: Outbox
     description: Transactional outbox snapshot for `ev.invoice.invoice-state-changed.v1`.
+  - name: GuestReceipts
+    description: AFIR EU 2023/1804 statutory ad-hoc guest charging receipts (zero PII, account-free).
 paths:
   /v1/invoices:
     get: {operationId: listInvoices, tags: [Invoices], parameters: [{$ref: "#/components/parameters/TenantIdHeader"}, {name: driverRef, in: query, schema: {type: string}}, {name: cdrId, in: query, schema: {type: string}}, {name: paymentId, in: query, schema: {type: string}}], responses: {"200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/InvoiceResponse"}}}}}, "400": {$ref: "#/components/responses/BadRequest"}, "401": {$ref: "#/components/responses/Unauthorized"}, "403": {$ref: "#/components/responses/Forbidden"}}}
@@ -61,6 +63,40 @@ paths:
                 $ref: '#/components/schemas/InvoiceResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /v1/guest/receipts/{paymentId}:
+    get:
+      operationId: getGuestReceiptByPaymentId
+      tags:
+        - GuestReceipts
+      summary: Retrieve statutory AFIR guest receipt by paymentId
+      description: |
+        Returns the VAT-broken-down statutory AFIR guest receipt for `(X-Tenant-Id, paymentId)`
+        without requiring a driver account (`accountRequired=false`) and with zero PII.
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TraceparentHeader'
+      responses:
+        '200':
+          description: Guest receipt found for paymentId.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuestReceiptResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /v1/invoices/events/cdr:
@@ -362,6 +398,42 @@ components:
           type: string
           format: date-time
         driverRef: {type: [string, "null"]}
+        kwhMillis: {type: [integer, "null"], format: int64}
+    GuestReceiptResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - receiptId
+        - invoiceId
+        - paymentId
+        - cdrId
+        - totalMinor
+        - netMinor
+        - vatMinor
+        - vatRateBps
+        - currency
+        - state
+        - receiptMode
+        - legalBasis
+        - accountRequired
+        - vatIncluded
+        - issuedAt
+      properties:
+        receiptId: {type: string, minLength: 1, maxLength: 128}
+        invoiceId: {type: string, minLength: 1, maxLength: 128}
+        paymentId: {$ref: '#/components/schemas/ExternalRefId'}
+        cdrId: {$ref: '#/components/schemas/ExternalRefId'}
+        totalMinor: {type: integer, format: int64, minimum: 1}
+        netMinor: {type: integer, format: int64, minimum: 0}
+        vatMinor: {type: integer, format: int64, minimum: 0}
+        vatRateBps: {type: integer, format: int32, minimum: 0, maximum: 10000}
+        currency: {$ref: '#/components/schemas/CurrencyCode'}
+        state: {type: string, enum: [ISSUED]}
+        receiptMode: {type: string, const: GUEST_AFIR}
+        legalBasis: {type: string, const: AFIR_AD_HOC_STATUTORY}
+        accountRequired: {type: boolean}
+        vatIncluded: {type: boolean}
+        issuedAt: {type: string, format: date-time}
         kwhMillis: {type: [integer, "null"], format: int64}
     SagaTransitionResponse:
       type: object

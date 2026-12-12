@@ -24,6 +24,19 @@ import tools.jackson.databind.ObjectMapper;
 @Configuration
 public class InvoicingConfiguration {
     @Bean Clock clock() { return Clock.systemUTC(); }
+    /** Single-loader policy configuration for AFIR statutory guest receipts. */
+    public record GuestReceiptConfig(int vatRateBps) {
+        public static final int DEFAULT_VAT_RATE_BPS = 2000;
+        public GuestReceiptConfig {
+            if (vatRateBps < 0 || vatRateBps > 10_000) {
+                throw new IllegalArgumentException("guestVatRateBps must be between 0 and 10000");
+            }
+        }
+    }
+    @Bean public GuestReceiptConfig guestReceiptConfig(
+            @Value("${con.invoicing.guest-vat-rate-bps:2000}") int vatRateBps) {
+        return new GuestReceiptConfig(vatRateBps);
+    }
     @Bean(destroyMethod = "close") @ConditionalOnExpression("!'${con.storage.database-url:}'.trim().isEmpty()")
     HikariDataSource primaryDataSource(@Value("${con.storage.database-url:}") String u,
             @Value("${con.storage.database-user:}") String usr, @Value("${con.storage.database-password:}") String pw) {

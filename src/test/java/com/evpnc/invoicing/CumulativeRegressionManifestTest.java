@@ -11,7 +11,7 @@ class CumulativeRegressionManifestTest {
         "InvoicingWalkingSkeletonSmokeTest", "InvoiceControllerWebMvcTest", "OpenApiContractTest",
         "CumulativeRegressionManifestTest", "SecurityAuthTest", "KafkaOutboxPublisherTest",
         "OutboxRelayServiceTest", "PostgresPersistenceAndOutboxTest",
-        "InvoiceOutboxControllerAndDedupeTest");
+        "InvoiceOutboxControllerAndDedupeTest", "GuestReceiptControllerWebMvcTest");
     @Test void manifestDeclaresAllCumulativeSuitesAsPass() throws Exception {
         Path m = Path.of("regression/MVP-4.manifest"); assertTrue(Files.exists(m)); String b = Files.readString(m);
         assertTrue(b.contains("[mvp4]") && b.contains("[invoicing-cumulative-suites]"));

@@ -91,6 +91,19 @@ class InvoicingWalkingSkeletonSmokeTest {
                 crossTenantRequest, HttpResponse.BodyHandlers.ofString());
             assertEquals(404, crossTenantResponse.statusCode());
             assertTrue(crossTenantResponse.body().contains("\"invoice_not_found\""));
+
+            HttpRequest guestReceiptRequest = HttpRequest.newBuilder(
+                    URI.create("http://localhost:" + port + "/v1/guest/receipts/pay-smoke-1"))
+                .timeout(Duration.ofSeconds(5))
+                .header("X-Tenant-Id", "cpo-smoke-1")
+                .GET()
+                .build();
+            HttpResponse<String> guestReceiptResponse = client.send(
+                guestReceiptRequest, HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, guestReceiptResponse.statusCode());
+            assertTrue(guestReceiptResponse.body().contains("\"receiptMode\":\"GUEST_AFIR\""));
+            assertTrue(guestReceiptResponse.body().contains("\"vatMinor\":5817"));
+            assertTrue(guestReceiptResponse.body().contains("\"netMinor\":29083"));
         }
     }
 }
